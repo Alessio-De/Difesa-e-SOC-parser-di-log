@@ -1,0 +1,212 @@
+aegis-soc-detection/
+├── docker-compose.yml          # Orchestrazione Elastic/OpenSearch + Python Engine
+├── README.md                   # Documentazione
+├── requirements.txt            # Dipendenze Python
+├── data/
+│   ├── sample_auth_logs.json   # Log simulati (es. Entra ID / Okta / API Gateway)
+│   └── sample_net_flows.csv    # Log di rete simulati (es. Zeek / Suricata)
+├── src/
+│   ├── log_parser.py           # Parser e normalizzatore (formato ECS-like)
+│   ├── token_detector.py       # Rilevamento abuso di token (Impossible Travel, Replay)
+│   └── net_anomaly.py          # Rilevamento Beaconing C2 e DNS Tunneling
+└── siem_artifacts/
+    ├── sigma_token_abuse.yml   # Regola standard Sigma
+    └── kibana_dashboard.ndjson # Export configurazione dashboard
+
+I SOC cercano chi sa gestire dati sporchi e portarli a uno standard (come Elastic Common Schema).
+
+import json
+import csv
+from datetime import datetime
+
+class SOCLogParser:
+    """Normalizza log eterogenei in uno schema unificato per il SIEM."""
+
+    @staticmethod
+    def parse_auth_log(raw_line: str) -> dict:
+        data = json.loads(raw_line)
+        return {
+            "timestamp": data.get("ts"),
+            "event.category": "authentication",
+            "user.name": data.get("actor", {}).get("email"),
+            "source.ip": data.get("client", {}).get("ip"),
+            "source.geo.country_iso_code": data.get("client", {}).get("country"),
+            "token.id": data.get("session", {}).get("token_hash"),
+            "user_agent.original": data.get("client", {}).get("ua"),
+            "event.outcome": "success" if data.get("status") == 200 else "failure"
+        }
+
+    @staticmethod
+    def parse_netflow_csv(filepath: str) -> list:
+        normalized = []
+        with open(filepath, mode='r', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                normalized.append({
+                    "timestamp": row["timestamp"],
+                    "event.category": "network",
+                    "source.ip": row["src_ip"],
+                    "destination.ip": row["dst_ip"],
+                    "destination.port": int(row["dst_port"]),
+                    "network.bytes": int(row["bytes_out"]),
+                    "dns.question.name": row.get("dns_query", "")
+                })
+        return normalized
+
+
+B. src/token_detector.py (Rilevamento Abuso di Token)
+
+Rileva il furto di sessione (Session Hijacking / Token Replay) controllando se lo stesso token_hash viene usato da paesi diversi o User-Agent incompatibili in finestre temporali ristrette.
+from datetime import datetime
+from collections import defaultdict
+
+class TokenAbuseDetector:
+    def __init__(self, time_window_minutes: int = 30):
+        self.token_history = defaultdict(list)
+        self.time_window = time_window_minutes * 60
+
+    def analyze_event(self, event: dict) -> dict | None:
+        token_id = event.get("token.id")
+        if not token_id or event.get("event.outcome") != "success":
+            return None
+
+        current_time = datetime.fromisoformat(event["timestamp"]).timestamp()
+        current_ip = event["source.ip"]
+        current_country = event["source.geo.country_iso_code"]
+        current_ua = event["user_agent.original"]
+
+        alerts = []
+        for prev in self.token_history[token_id]:
+            time_diff = abs(current_time - prev["time"])
+            
+            # 1. Impossible Travel / Multi-Country Token Usage
+            if current_country != prev["country"] and time_diff < self.time_window:
+                alerts.append({
+                    "rule_name": "Token Replay - Multi-Country Usage",
+                    "severity": "HIGH",
+                    "mitre_tactic": "TA0006 - Credential Access (T1528)",
+                    "user": event["user.name"],
+                    "token_id": token_id,
+                    "details": f"Token usato in {prev['country']} ({prev['ip']}) e poi in {current_country} ({current_ip}) in {int(time_diff)}s"
+                })
+
+            # 2. User-Agent Switch sullo stesso token
+            elif current_ua != prev["ua"] and current_ip != prev["ip"]:
+                alerts.append({
+                    "rule_name": "Suspicious Token Session Hijack (UA Mismatch)",
+                    "severity": "MEDIUM",
+                    "mitre_tactic": "TA0008 - Lateral Movement (T1550.001)",
+                    "user": event["user.name"],
+                    "token_id": token_id,
+                    "details": f"Cambio improvviso di User-Agent da '{prev['ua']}' a '{current_ua}'"
+                })
+
+        self.token_history[token_id].append({
+            "time": current_time,
+            "ip": current_ip,
+            "country": current_country,
+            "ua": current_ua
+        })
+
+        return alerts[0] if alerts else None
+
+Calcola la varianza degli intervalli di tempo tra connessioni verso lo stesso IP esterno per identificare traffico automatizzato tipico di malware (Cobalt Strike, Sliver, ecc.).
+python
+import statistics
+from datetime import datetime
+from collections import defaultdict
+
+class NetworkAnomalyDetector:
+    def __init__(self, min_connections: int = 5, jitter_threshold: float = 0.15):
+        self.connections = defaultdict(list)
+        self.min_connections = min_connections
+        self.jitter_threshold = jitter_threshold
+
+    def detect_beaconing(self, net_events: list) -> list:
+        alerts = []
+        for ev in net_events:
+            pair = (ev["source.ip"], ev["destination.ip"], ev["destination.port"])
+            ts = datetime.fromisoformat(ev["timestamp"]).timestamp()
+            self.connections[pair].append(ts)
+
+        for (src, dst, port), timestamps in self.connections.items():
+            if len(timestamps) < self.min_connections:
+                continue
+
+            timestamps.sort()
+            intervals = [timestamps[i+1] - timestamps[i] for i in range(len(timestamps)-1)]
+            
+            mean_interval = statistics.mean(intervals)
+            if mean_interval == 0:
+                continue
+                
+            stdev_interval = statistics.stdev(intervals)
+            coefficient_of_variation = stdev_interval / mean_interval
+
+            # Bassa variazione = traffico periodico regolare (C2 Beaconing)
+            if coefficient_of_variation <= self.jitter_threshold:
+                alerts.append({
+                    "rule_name": "Potential C2 Beaconing Detected",
+                    "severity": "HIGH",
+                    "mitre_tactic": "TA0011 - Command and Control (T1071)",
+                    "source_ip": src,
+                    "destination": f"{dst}:{port}",
+                    "details": f"Intervallo medio: {mean_interval:.2f}s | Jitter (CV): {coefficient_of_variation:.3f}"
+                })
+        return alerts
+
+
+D. siem_artifacts/sigma_token_abuse.yml (Regola Detection Engineering)
+
+Includere una regola Sigma standard industriali di Detection Engineering.
+title: Cloud/API Token Replay Across Multiple Geographies
+id: 8f9a2c10-4b3d-4e8a-9c1f-2d5e6f7a8b9c
+status: experimental
+description: Rileva l'utilizzo dello stesso identificativo di token di sessione da due nazioni diverse in un breve lasso di tempo.
+author: IlTuoNome
+date: 2026/12/17
+logsource:
+    category: authentication
+    product: cloud_idp
+detection:
+    selection:
+        event.outcome: 'success'
+    timeframe: 30m
+    condition: selection | count(source.geo.country_iso_code) by token.id > 1
+falsepositives:
+    - Utenti che attivano o disattivano una VPN aziendale durante una sessione attiva
+level: high
+tags:
+    - attack.credential_access
+    - attack.t1528
+
+
+# 🛡️ Aegis-SOC: Detection Engineering & Threat Hunting Pipeline
+
+![Python](https://shields.io)
+![MITRE ATT&CK](https://shields.io)
+![Sigma](https://shields.io)
+
+**Aegis-SOC** è una pipeline modulare di Detection Engineering progettata per ingerire log grezzi, normalizzarli secondo lo standard **Elastic Common Schema (ECS)** e rilevare tecniche di attacco avanzate mappate su **MITRE ATT&CK**.
+
+## 🎯 Obiettivi del Progetto
+* **Log Parsing & Normalization:** Conversione di log JSON (IdP/Auth) e CSV (NetFlow/Zeek) in un formato strutturato e interrogabile.
+* **Identity Threat Detection (ITDR):** Rilevamento di *Token Replay* e *Session Hijacking* tramite correlazione temporale, geografica e di User-Agent (`T1528`, `T1550.001`).
+* **Network Anomaly Detection:** Analisi statistica (Coefficiente di Variazione / Jitter) per individuare traffico *Command & Control (C2) Beaconing* (`T1071`).
+* **SIEM & Detection-as-Code:** Regole esportabili in formato **Sigma** e configurazione dashboard per Kibana/OpenSearch.
+
+## 📊 Architettura della Dashboard SIEM
+La dashboard inclusa (`siem_artifacts/kibana_dashboard.ndjson`) fornisce 4 viste essenziali per un analista SOC Tier 1/Tier 2:
+1. **Alert Triage Queue:** Tabella prioritizzata per severità e tattica MITRE.
+2. **Token Anomaly Map:** Mappa geografica delle sessioni con salto di IP/Nazione.
+3. **Top Beaconing Candidates:** Grafico a dispersione (Intervallo medio vs Jitter) delle connessioni in uscita.
+4. **Authentication Health:** Rapporto successi/fallimenti per identificare password spraying.
+
+## 🚀 Quick Start
+```bash
+git clone https://github.com
+cd aegis-soc-detection
+pip install -r requirements.txt
+python main.py --auth data/sample_auth_logs.json --net data/sample_net_flows.csv
+```
+
